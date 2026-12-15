@@ -369,7 +369,10 @@ function createMongoStore() {
 
 function createSupabaseStore() {
   const { createClient } = require('@supabase/supabase-js');
-  const sb = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY);
+  const ws = require('ws');
+  const sb = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY, {
+    realtime: { websocketImpl: ws },
+  });
 
   return {
     async connect() { console.log('Supabase connected'); },
