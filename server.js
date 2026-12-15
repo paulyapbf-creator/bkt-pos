@@ -365,6 +365,95 @@ function createMongoStore() {
   };
 }
 
+// ─── Supabase store ───────────────────────────────────────────────────────────
+
+function createSupabaseStore() {
+  const { createClient } = require('@supabase/supabase-js');
+  const sb = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY);
+
+  return {
+    async connect() { console.log('Supabase connected'); },
+
+    async getBill(table) {
+      const { data } = await sb.from('bills').select('data').eq('table_name', table).maybeSingle();
+      return data ? data.data : null;
+    },
+    async getAllBills() {
+      const { data } = await sb.from('bills').select('table_name, data');
+      if (!data) return {};
+      return Object.fromEntries(data.map(r => [r.table_name, r.data]));
+    },
+    async saveBill(table, bill) {
+      await sb.from('bills').upsert({ table_name: table, data: bill, updated_at: new Date().toISOString() });
+    },
+    async deleteBill(table) {
+      await sb.from('bills').delete().eq('table_name', table);
+    },
+
+    async getSettings() {
+      const { data } = await sb.from('settings').select('data').eq('key', 'main').maybeSingle();
+      return data ? data.data : {};
+    },
+    async saveSettings(s) {
+      await sb.from('settings').upsert({ key: 'main', data: s });
+    },
+    async deleteSettings() {
+      await sb.from('settings').delete().eq('key', 'main');
+    },
+
+    async getMenuItems() {
+      const { data } = await sb.from('settings').select('data').eq('key', 'menu').maybeSingle();
+      return data ? data.data.items : [];
+    },
+    async saveMenuItems(items) {
+      await sb.from('settings').upsert({ key: 'menu', data: { items } });
+    },
+
+    async addOrderHistory(o) {
+      await sb.from('order_history').upsert({ id: o.id, data: o, timestamp: o.timestamp || Date.now() });
+    },
+    async getOrderHistory(from, to) {
+      let q = sb.from('order_history').select('data').order('timestamp', { ascending: false }).limit(3000);
+      if (from) q = q.gte('timestamp', from);
+      if (to)   q = q.lte('timestamp', to);
+      const { data } = await q;
+      return (data || []).map(r => r.data);
+    },
+    async deleteOrderHistory() {
+      await sb.from('order_history').delete().gte('timestamp', 0);
+    },
+    async deleteOrderById(id) {
+      await sb.from('order_history').delete().eq('id', id);
+    },
+    async updateOrderById(id, updates) {
+      const { data } = await sb.from('order_history').select('data').eq('id', id).maybeSingle();
+      if (!data) return;
+      await sb.from('order_history').update({ data: { ...data.data, ...updates } }).eq('id', id);
+    },
+
+    async addKdsHistory(e) {
+      await sb.from('kds_history').insert({ data: e, served_at: e.servedAt || Date.now() });
+    },
+    async getKdsHistory() {
+      const { data } = await sb.from('kds_history').select('data').order('served_at', { ascending: false }).limit(200);
+      return (data || []).map(r => r.data);
+    },
+    async deleteKdsHistory() {
+      await sb.from('kds_history').delete().gt('id', 0);
+    },
+
+    async getUsers() {
+      const { data } = await sb.from('settings').select('data').eq('key', 'users').maybeSingle();
+      return data ? data.data.users : [];
+    },
+    async saveUsers(users) {
+      await sb.from('settings').upsert({ key: 'users', data: { users } });
+    },
+
+    close() {},
+  };
+}
+
 // ─── SaaS: Tenant store factory (reuses shared MongoClient) ──────────────────
 
 function createTenantStore(dbName) {
@@ -2151,7 +2240,9 @@ async function start() {
     console.log('Demo database ready (pos_demo)');
   } else {
     // ── Single-tenant mode (original behavior) ──
-    store = process.env.MONGODB_URI ? createMongoStore() : createFileStore();
+    store = process.env.SUPABASE_URL ? createSupabaseStore()
+          : process.env.MONGODB_URI  ? createMongoStore()
+          : createFileStore();
     await store.connect();
     await cleanupStaleBills(store);
 
@@ -2182,7 +2273,7 @@ async function start() {
         if (iface.family === 'IPv4' && !iface.internal) { localIP = iface.address; break; }
       }
     }
-    const mode = process.env.MONGODB_URI ? 'MongoDB (cloud)' : 'File (local)';
+    const mode = process.env.SUPABASE_URL ? 'Supabase (cloud)' : process.env.MONGODB_URI ? 'MongoDB (cloud)' : 'File (local)';
     const railwayDomain = process.env.RAILWAY_PUBLIC_DOMAIN;
     const baseUrl = railwayDomain ? `https://${railwayDomain}` : `http://${localIP}:${PORT}`;
     console.log(`\nPOS Server running  [${mode}]`);
