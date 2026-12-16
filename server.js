@@ -160,7 +160,7 @@ app.use(async (req, res, next) => {
     return res.status(403).send(BLOCKED_PAGE('Store Not Found', 'Please use the link provided by your administrator to access the POS.'));
   }
 
-  const tenant = await saasDb?.collection('tenants').findOne({ slug });
+  const { data: tenant } = await getSb().from('tenants').select('slug, status').eq('slug', slug).maybeSingle();
   if (!tenant) {
     return res.status(404).send(BLOCKED_PAGE('Store Not Found', 'This store does not exist. Please check your link.'));
   }
@@ -223,9 +223,20 @@ app.get('/dashboard', (req, res) => res.redirect('/dashboard.html'));
 
 // ─── SaaS multi-tenant ───────────────────────────────────────────────────────
 const isSaasMode = process.env.SAAS_MODE === 'true';
-let saasClient = null;  // shared MongoClient for all tenants
-let saasDb = null;      // the 'saas' registry database
 const tenantStores = new Map(); // slug -> store object
+
+// Shared Supabase client (lazy)
+let _sbClient = null;
+function getSb() {
+  if (!_sbClient) {
+    const { createClient } = require('@supabase/supabase-js');
+    const WebSocket = require('ws');
+    _sbClient = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY, {
+      realtime: { transport: WebSocket },
+    });
+  }
+  return _sbClient;
+}
 
 function parseCookie(cookieHeader, name) {
   if (!cookieHeader) return null;
@@ -365,162 +376,138 @@ function createMongoStore() {
   };
 }
 
-// ─── Supabase store ───────────────────────────────────────────────────────────
+// ─── Supabase store (unified single- and multi-tenant) ───────────────────────
+// All rows are tagged with tenant_slug. Single-tenant uses '_default'.
 
-function createSupabaseStore() {
-  const { createClient } = require('@supabase/supabase-js');
-  const WebSocket = require('ws');
-  const sb = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_KEY, {
-    realtime: { transport: WebSocket },
-  });
-
+function createSupabaseTenantStore(slug) {
+  const sb = getSb();
   return {
-    async connect() { console.log('Supabase connected'); },
+    slug,
+    async connect() { console.log(`Supabase connected [${slug}]`); },
 
     async getBill(table) {
-      const { data } = await sb.from('bills').select('data').eq('table_name', table).maybeSingle();
+      const { data } = await sb.from('bills').select('data').eq('tenant_slug', slug).eq('table_name', table).maybeSingle();
       return data ? data.data : null;
     },
     async getAllBills() {
-      const { data } = await sb.from('bills').select('table_name, data');
+      const { data } = await sb.from('bills').select('table_name, data').eq('tenant_slug', slug);
       if (!data) return {};
       return Object.fromEntries(data.map(r => [r.table_name, r.data]));
     },
     async saveBill(table, bill) {
-      await sb.from('bills').upsert({ table_name: table, data: bill, updated_at: new Date().toISOString() });
+      await sb.from('bills').upsert(
+        { tenant_slug: slug, table_name: table, data: bill, updated_at: new Date().toISOString() },
+        { onConflict: 'tenant_slug,table_name' }
+      );
     },
     async deleteBill(table) {
-      await sb.from('bills').delete().eq('table_name', table);
+      await sb.from('bills').delete().eq('tenant_slug', slug).eq('table_name', table);
     },
 
     async getSettings() {
-      const { data } = await sb.from('settings').select('data').eq('key', 'main').maybeSingle();
+      const { data } = await sb.from('settings').select('data').eq('tenant_slug', slug).eq('key', 'main').maybeSingle();
       return data ? data.data : {};
     },
     async saveSettings(s) {
-      await sb.from('settings').upsert({ key: 'main', data: s });
+      await sb.from('settings').upsert({ tenant_slug: slug, key: 'main', data: s }, { onConflict: 'tenant_slug,key' });
     },
     async deleteSettings() {
-      await sb.from('settings').delete().eq('key', 'main');
+      await sb.from('settings').delete().eq('tenant_slug', slug).eq('key', 'main');
     },
 
     async getMenuItems() {
-      const { data } = await sb.from('settings').select('data').eq('key', 'menu').maybeSingle();
+      const { data } = await sb.from('settings').select('data').eq('tenant_slug', slug).eq('key', 'menu').maybeSingle();
       return data ? data.data.items : [];
     },
     async saveMenuItems(items) {
-      await sb.from('settings').upsert({ key: 'menu', data: { items } });
+      await sb.from('settings').upsert({ tenant_slug: slug, key: 'menu', data: { items } }, { onConflict: 'tenant_slug,key' });
     },
 
     async addOrderHistory(o) {
-      await sb.from('order_history').upsert({ id: o.id, data: o, timestamp: o.timestamp || Date.now() });
+      await sb.from('order_history').upsert({ id: o.id, tenant_slug: slug, data: o, timestamp: o.timestamp || Date.now() });
     },
     async getOrderHistory(from, to) {
-      let q = sb.from('order_history').select('data').order('timestamp', { ascending: false }).limit(3000);
+      let q = sb.from('order_history').select('data').eq('tenant_slug', slug).order('timestamp', { ascending: false }).limit(3000);
       if (from) q = q.gte('timestamp', from);
       if (to)   q = q.lte('timestamp', to);
       const { data } = await q;
       return (data || []).map(r => r.data);
     },
     async deleteOrderHistory() {
-      await sb.from('order_history').delete().gte('timestamp', 0);
+      await sb.from('order_history').delete().eq('tenant_slug', slug);
     },
     async deleteOrderById(id) {
-      await sb.from('order_history').delete().eq('id', id);
+      await sb.from('order_history').delete().eq('tenant_slug', slug).eq('id', id);
     },
     async updateOrderById(id, updates) {
-      const { data } = await sb.from('order_history').select('data').eq('id', id).maybeSingle();
+      const { data } = await sb.from('order_history').select('data').eq('tenant_slug', slug).eq('id', id).maybeSingle();
       if (!data) return;
-      await sb.from('order_history').update({ data: { ...data.data, ...updates } }).eq('id', id);
+      await sb.from('order_history').update({ data: { ...data.data, ...updates } }).eq('tenant_slug', slug).eq('id', id);
     },
 
     async addKdsHistory(e) {
-      await sb.from('kds_history').insert({ data: e, served_at: e.servedAt || Date.now() });
+      await sb.from('kds_history').insert({ tenant_slug: slug, data: e, served_at: e.servedAt || Date.now() });
     },
     async getKdsHistory() {
-      const { data } = await sb.from('kds_history').select('data').order('served_at', { ascending: false }).limit(200);
+      const { data } = await sb.from('kds_history').select('data').eq('tenant_slug', slug).order('served_at', { ascending: false }).limit(200);
       return (data || []).map(r => r.data);
     },
     async deleteKdsHistory() {
-      await sb.from('kds_history').delete().gt('id', 0);
+      await sb.from('kds_history').delete().eq('tenant_slug', slug);
     },
 
     async getUsers() {
-      const { data } = await sb.from('settings').select('data').eq('key', 'users').maybeSingle();
+      const { data } = await sb.from('settings').select('data').eq('tenant_slug', slug).eq('key', 'users').maybeSingle();
       return data ? data.data.users : [];
     },
     async saveUsers(users) {
-      await sb.from('settings').upsert({ key: 'users', data: { users } });
+      await sb.from('settings').upsert({ tenant_slug: slug, key: 'users', data: { users } }, { onConflict: 'tenant_slug,key' });
     },
 
     close() {},
   };
 }
 
-// ─── SaaS: Tenant store factory (reuses shared MongoClient) ──────────────────
+// Convenience alias for single-tenant mode
+function createSupabaseStore() { return createSupabaseTenantStore('_default'); }
 
-function createTenantStore(dbName) {
-  const db = saasClient.db(dbName);
-  const col = name => db.collection(name);
-  function strip(doc) { if (!doc) return null; const { _id, ...rest } = doc; return rest; }
+// ─── SaaS: Tenant store cache ─────────────────────────────────────────────────
 
-  const s = {
-    dbName,
-    async connect() {
-      await col('orderHistory').createIndex({ timestamp: -1 });
-      await col('kdsHistory').createIndex({ servedAt: -1 });
-    },
-    async getBill(table)       { return strip(await col('bills').findOne({ _id: table })); },
-    async getAllBills()         { const docs = await col('bills').find({}).toArray(); return Object.fromEntries(docs.map(d => [d._id, strip(d)])); },
-    async saveBill(table, bill){ await col('bills').replaceOne({ _id: table }, { _id: table, ...bill }, { upsert: true }); },
-    async deleteBill(table)    { await col('bills').deleteOne({ _id: table }); },
-    async getSettings()        { return strip(await col('settings').findOne({ _id: 'main' })) || {}; },
-    async saveSettings(s)      { await col('settings').replaceOne({ _id: 'main' }, { _id: 'main', ...s }, { upsert: true }); },
-    async deleteSettings()     { await col('settings').deleteOne({ _id: 'main' }); },
-    async getMenuItems()       { const doc = await col('settings').findOne({ _id: 'menu' }); return doc ? doc.items : []; },
-    async saveMenuItems(items) { await col('settings').replaceOne({ _id: 'menu' }, { _id: 'menu', items }, { upsert: true }); },
-    async addOrderHistory(o)   { await col('orderHistory').insertOne({ ...o }); },
-    async getOrderHistory(from, to) {
-      const query = {};
-      if (from || to) { query.timestamp = {}; if (from) query.timestamp.$gte = from; if (to) query.timestamp.$lte = to; }
-      return (await col('orderHistory').find(query).sort({ timestamp: -1 }).limit(3000).toArray()).map(strip);
-    },
-    async deleteOrderHistory() { await col('orderHistory').deleteMany({}); },
-    async deleteOrderById(id)  { await col('orderHistory').deleteOne({ id }); },
-    async updateOrderById(id, updates) { await col('orderHistory').updateOne({ id }, { $set: updates }); },
-    async addKdsHistory(e)     { await col('kdsHistory').insertOne({ ...e }); },
-    async getKdsHistory()      { return (await col('kdsHistory').find({}).sort({ servedAt: -1 }).limit(200).toArray()).map(strip); },
-    async deleteKdsHistory()   { await col('kdsHistory').deleteMany({}); },
-    async getUsers()           { return (await col('users').find({}).toArray()).map(strip); },
-    async saveUsers(users)     { await col('users').deleteMany({}); if (users.length > 0) await col('users').insertMany(users.map(u => ({ ...u }))); },
-    close() {},
-  };
-  return s;
-}
-
-function getTenantStore(slug, dbName) {
+function getTenantStore(slug) {
   if (tenantStores.has(slug)) return tenantStores.get(slug);
-  const s = createTenantStore(dbName);
+  const s = createSupabaseTenantStore(slug);
   tenantStores.set(slug, s);
   return s;
 }
 
-// ─── SaaS: Tenant registry ──────────────────────────────────────────────────
+// ─── SaaS: Tenant registry (Supabase) ────────────────────────────────────────
 
 async function getTenantBySlug(slug) {
-  return await saasDb.collection('tenants').findOne({ slug, status: 'active' });
+  const { data } = await getSb().from('tenants').select('*').eq('slug', slug).eq('status', 'active').maybeSingle();
+  return data;
 }
 
 async function getAllActiveTenants() {
-  return await saasDb.collection('tenants').find({ status: 'active' }).project({ slug: 1, name: 1, _id: 0 }).toArray();
+  const { data } = await getSb().from('tenants').select('slug, name').eq('status', 'active');
+  return data || [];
 }
 
 async function initTenantDb(tenantStore) {
-  await tenantStore.connect();
   const users = await tenantStore.getUsers();
   if (!users || users.length === 0) {
     await tenantStore.saveUsers([{ id: 'user_default', name: 'Admin', pin: '1234', role: 'super' }]);
   }
+}
+
+// ─── SaaS: Config store (superuser password, etc.) ───────────────────────────
+
+async function getSaasConfig(key) {
+  const { data } = await getSb().from('saas_config').select('value').eq('key', key).maybeSingle();
+  return data ? data.value : null;
+}
+
+async function setSaasConfig(key, value) {
+  await getSb().from('saas_config').upsert({ key, value });
 }
 
 // ─── WebSocket hub ────────────────────────────────────────────────────────────
@@ -662,7 +649,7 @@ app.use('/api', async (req, res, next) => {
 
   req.tenant = tenant;
   req.tenantSlug = tenant.slug;
-  req.store = getTenantStore(tenant.slug, tenant.dbName);
+  req.store = getTenantStore(tenant.slug);
   next();
 });
 
@@ -700,35 +687,29 @@ function adminAuth(req, res, next) {
 // ─── Super user password ──────────────────────────────────────────────────────
 
 app.get('/api/admin/superuser', adminAuth, async (req, res) => {
-  if (!isSaasMode || !saasDb) return res.status(400).json({ error: 'SaaS mode not enabled' });
-  const doc = await saasDb.collection('config').findOne({ _id: 'superuser' });
+  if (!isSaasMode) return res.status(400).json({ error: 'SaaS mode not enabled' });
+  const doc = await getSaasConfig('superuser');
   res.json({ hasPassword: !!(doc && doc.password) });
 });
 
 app.put('/api/admin/superuser', adminAuth, async (req, res) => {
-  if (!isSaasMode || !saasDb) return res.status(400).json({ error: 'SaaS mode not enabled' });
+  if (!isSaasMode) return res.status(400).json({ error: 'SaaS mode not enabled' });
   const { password } = req.body;
   if (!password || password.length < 4) return res.status(400).json({ error: 'Password must be at least 4 characters' });
-  await saasDb.collection('config').updateOne(
-    { _id: 'superuser' },
-    { $set: { password, updatedAt: new Date() } },
-    { upsert: true }
-  );
+  await setSaasConfig('superuser', { password, updatedAt: new Date().toISOString() });
   res.json({ ok: true });
 });
 
 // Public: POS login calls this to validate super user password → returns tenant list
 app.post('/api/super-login', async (req, res) => {
-  if (!isSaasMode || !saasDb) return res.status(400).json({ error: 'Not available' });
+  if (!isSaasMode) return res.status(400).json({ error: 'Not available' });
   const { password } = req.body;
   if (!password) return res.status(400).json({ error: 'Password required' });
   try {
-    const doc = await saasDb.collection('config').findOne({ _id: 'superuser' });
+    const doc = await getSaasConfig('superuser');
     if (doc && doc.password && doc.password === password) {
-      const tenants = await saasDb.collection('tenants')
-        .find({ status: 'active' }, { projection: { slug: 1, name: 1, address: 1 } })
-        .toArray();
-      return res.json({ ok: true, tenants });
+      const { data: tenants } = await getSb().from('tenants').select('slug, name, address').eq('status', 'active');
+      return res.json({ ok: true, tenants: tenants || [] });
     }
     return res.status(403).json({ error: 'Invalid password' });
   } catch {
@@ -738,25 +719,22 @@ app.post('/api/super-login', async (req, res) => {
 
 app.get('/api/admin/tenants', adminAuth, async (req, res) => {
   if (!isSaasMode) return res.status(400).json({ error: 'SaaS mode not enabled' });
-  const tenants = await saasDb.collection('tenants').find({}).toArray();
-  res.json(tenants);
+  const { data } = await getSb().from('tenants').select('*');
+  res.json(data || []);
 });
 
 app.post('/api/admin/tenants', adminAuth, async (req, res) => {
   if (!isSaasMode) return res.status(400).json({ error: 'SaaS mode not enabled' });
   const { slug, name, address } = req.body;
   if (!slug || !name) return res.status(400).json({ error: 'slug and name required' });
-  const dbName = 'pos_' + slug.replace(/[^a-z0-9]/g, '_');
-  const tenant = { slug, name, address: address || '', dbName, status: 'active', createdAt: new Date(), updatedAt: new Date() };
-  try {
-    await saasDb.collection('tenants').insertOne(tenant);
-  } catch (e) {
-    if (e.code === 11000) return res.status(409).json({ error: 'Tenant slug already exists' });
-    throw e;
+  const tenant = { slug, name, address: address || '', status: 'active', demo_menu: false, created_at: new Date().toISOString(), updated_at: new Date().toISOString() };
+  const { error } = await getSb().from('tenants').insert(tenant);
+  if (error) {
+    if (error.code === '23505') return res.status(409).json({ error: 'Tenant slug already exists' });
+    return res.status(500).json({ error: error.message });
   }
-  const tenantStore = getTenantStore(slug, dbName);
+  const tenantStore = getTenantStore(slug);
   await initTenantDb(tenantStore);
-  // Sync shop name/address to tenant settings
   await tenantStore.saveSettings({ shopName: name, shopAddress: address || '' });
   res.json(tenant);
 });
@@ -767,15 +745,12 @@ app.put('/api/admin/tenants/:slug', adminAuth, async (req, res) => {
   if (req.body.name !== undefined) updates.name = req.body.name;
   if (req.body.address !== undefined) updates.address = req.body.address;
   if (req.body.status) updates.status = req.body.status;
-  updates.updatedAt = new Date();
-  const result = await saasDb.collection('tenants').findOneAndUpdate(
-    { slug: req.params.slug }, { $set: updates }, { returnDocument: 'after' }
-  );
+  updates.updated_at = new Date().toISOString();
+  const { data: result } = await getSb().from('tenants').update(updates).eq('slug', req.params.slug).select().maybeSingle();
   if (!result) return res.status(404).json({ error: 'Tenant not found' });
   if (updates.status === 'disabled') tenantStores.delete(req.params.slug);
-  // Sync shop name/address to tenant settings if changed
   if (updates.name !== undefined || updates.address !== undefined) {
-    const ts = getTenantStore(result.slug, result.dbName);
+    const ts = getTenantStore(result.slug);
     const settings = await ts.getSettings();
     if (updates.name !== undefined) settings.shopName = updates.name;
     if (updates.address !== undefined) settings.shopAddress = updates.address;
@@ -787,20 +762,17 @@ app.put('/api/admin/tenants/:slug', adminAuth, async (req, res) => {
 
 app.delete('/api/admin/tenants/:slug', adminAuth, async (req, res) => {
   if (!isSaasMode) return res.status(400).json({ error: 'SaaS mode not enabled' });
-  const tenant = await saasDb.collection('tenants').findOne({ slug: req.params.slug });
+  const { data: tenant } = await getSb().from('tenants').select('slug, name').eq('slug', req.params.slug).maybeSingle();
   if (!tenant) return res.status(404).json({ error: 'Tenant not found' });
-
   try {
-    // Drop the tenant's database to free cloud storage
-    if (tenant.dbName) {
-      const tenantDb = saasClient.db(tenant.dbName);
-      await tenantDb.dropDatabase();
-    }
-    // Remove tenant record
-    await saasDb.collection('tenants').deleteOne({ slug: req.params.slug });
-    // Remove from in-memory cache
+    const sb = getSb();
+    await sb.from('bills').delete().eq('tenant_slug', req.params.slug);
+    await sb.from('settings').delete().eq('tenant_slug', req.params.slug);
+    await sb.from('order_history').delete().eq('tenant_slug', req.params.slug);
+    await sb.from('kds_history').delete().eq('tenant_slug', req.params.slug);
+    await sb.from('tenants').delete().eq('slug', req.params.slug);
     tenantStores.delete(req.params.slug);
-    res.json({ ok: true, deleted: tenant.name, dbDropped: tenant.dbName });
+    res.json({ ok: true, deleted: tenant.name });
   } catch (e) {
     res.status(500).json({ error: `Failed to delete tenant: ${e.message}` });
   }
@@ -810,10 +782,10 @@ app.delete('/api/admin/tenants/:slug', adminAuth, async (req, res) => {
 
 app.get('/api/admin/tenants/:slug/sales', adminAuth, async (req, res) => {
   if (!isSaasMode) return res.status(400).json({ error: 'SaaS mode not enabled' });
-  const tenant = await saasDb.collection('tenants').findOne({ slug: req.params.slug });
+  const { data: tenant } = await getSb().from('tenants').select('*').eq('slug', req.params.slug).maybeSingle();
   if (!tenant) return res.status(404).json({ error: 'Tenant not found' });
 
-  const ts = getTenantStore(tenant.slug, tenant.dbName);
+  const ts = getTenantStore(tenant.slug);
   const from = req.query.from ? Number(req.query.from) : undefined;
   const to   = req.query.to   ? Number(req.query.to)   : undefined;
   const orders = await ts.getOrderHistory(from, to);
@@ -850,10 +822,10 @@ app.get('/api/admin/tenants/:slug/sales', adminAuth, async (req, res) => {
 
 app.post('/api/admin/tenants/:slug/reset', adminAuth, async (req, res) => {
   if (!isSaasMode) return res.status(400).json({ error: 'SaaS mode not enabled' });
-  const tenant = await saasDb.collection('tenants').findOne({ slug: req.params.slug });
+  const { data: tenant } = await getSb().from('tenants').select('*').eq('slug', req.params.slug).maybeSingle();
   if (!tenant) return res.status(404).json({ error: 'Tenant not found' });
 
-  const ts = getTenantStore(tenant.slug, tenant.dbName);
+  const ts = getTenantStore(tenant.slug);
   const what = req.body.what || 'all'; // 'all', 'orders', 'bills', 'menu', 'settings'
 
   if (what === 'all' || what === 'orders') await ts.deleteOrderHistory();
@@ -889,9 +861,9 @@ app.put('/api/admin/demo/menu', adminAuth, async (req, res) => {
 // Copy a tenant's menu to the demo database
 app.post('/api/admin/demo/copy-from/:slug', adminAuth, async (req, res) => {
   if (!isSaasMode || !demoStore) return res.status(400).json({ error: 'SaaS mode not enabled' });
-  const tenant = await saasDb.collection('tenants').findOne({ slug: req.params.slug });
+  const { data: tenant } = await getSb().from('tenants').select('*').eq('slug', req.params.slug).maybeSingle();
   if (!tenant) return res.status(404).json({ error: 'Tenant not found' });
-  const ts = getTenantStore(tenant.slug, tenant.dbName);
+  const ts = getTenantStore(tenant.slug);
   const menu = await ts.getMenuItems();
   await demoStore.saveMenuItems(menu);
   res.json({ ok: true, items: menu.length });
@@ -901,11 +873,7 @@ app.post('/api/admin/demo/copy-from/:slug', adminAuth, async (req, res) => {
 app.put('/api/admin/tenants/:slug/demo', adminAuth, async (req, res) => {
   if (!isSaasMode) return res.status(400).json({ error: 'SaaS mode not enabled' });
   const enabled = !!req.body.enabled;
-  const result = await saasDb.collection('tenants').findOneAndUpdate(
-    { slug: req.params.slug },
-    { $set: { demoMenu: enabled, updatedAt: new Date() } },
-    { returnDocument: 'after' }
-  );
+  const { data: result } = await getSb().from('tenants').update({ demo_menu: enabled, updated_at: new Date().toISOString() }).eq('slug', req.params.slug).select().maybeSingle();
   if (!result) return res.status(404).json({ error: 'Tenant not found' });
   broadcast(req.params.slug, ['pos', 'kds'], { type: 'admin:refresh', reason: 'demo:toggled' });
   res.json(result);
@@ -1021,13 +989,13 @@ app.post('/api/menu-import/extract', async (req, res) => {
 // Import extracted items into a tenant's menu
 app.post('/api/admin/tenants/:slug/menu-import', adminAuth, async (req, res) => {
   if (!isSaasMode) return res.status(400).json({ error: 'SaaS mode not enabled' });
-  const tenant = await saasDb.collection('tenants').findOne({ slug: req.params.slug });
+  const { data: tenant } = await getSb().from('tenants').select('*').eq('slug', req.params.slug).maybeSingle();
   if (!tenant) return res.status(404).json({ error: 'Tenant not found' });
 
   const { items, mode } = req.body; // mode: 'replace' or 'append'
   if (!items || !Array.isArray(items)) return res.status(400).json({ error: 'items array required' });
 
-  const ts = getTenantStore(tenant.slug, tenant.dbName);
+  const ts = getTenantStore(tenant.slug);
 
   if (mode === 'append') {
     const existing = await ts.getMenuItems();
@@ -1051,28 +1019,51 @@ app.post('/api/admin/tenants/:slug/menu-import', adminAuth, async (req, res) => 
 
 // ─── Admin: Backup ───────────────────────────────────────────────────────────
 
-const BACKUP_COLLECTIONS = ['bills', 'settings', 'orderHistory', 'kdsHistory', 'users'];
+async function exportTenantDb(slug) {
+  const sb = getSb();
+  const { data: bills }    = await sb.from('bills').select('table_name, data, updated_at').eq('tenant_slug', slug);
+  const { data: settings } = await sb.from('settings').select('key, data').eq('tenant_slug', slug);
+  const { data: orders }   = await sb.from('order_history').select('id, data, timestamp').eq('tenant_slug', slug);
+  const { data: kds }      = await sb.from('kds_history').select('data, served_at').eq('tenant_slug', slug);
+  return { bills: bills || [], settings: settings || [], orderHistory: orders || [], kdsHistory: kds || [] };
+}
 
-async function exportTenantDb(dbName) {
-  const db = saasClient.db(dbName);
-  const cols = {};
-  for (const name of BACKUP_COLLECTIONS) {
-    try { cols[name] = await db.collection(name).find({}).toArray(); }
-    catch { cols[name] = []; }
+async function restoreTenantCols(slug, collections) {
+  const sb = getSb();
+  const out = {};
+  if (collections.bills && collections.bills.length) {
+    await sb.from('bills').delete().eq('tenant_slug', slug);
+    await sb.from('bills').insert(collections.bills.map(r => ({ tenant_slug: slug, table_name: r.table_name, data: r.data, updated_at: r.updated_at })));
+    out.bills = collections.bills.length;
   }
-  return cols;
+  if (collections.settings && collections.settings.length) {
+    await sb.from('settings').delete().eq('tenant_slug', slug);
+    await sb.from('settings').insert(collections.settings.map(r => ({ tenant_slug: slug, key: r.key, data: r.data })));
+    out.settings = collections.settings.length;
+  }
+  if (collections.orderHistory && collections.orderHistory.length) {
+    await sb.from('order_history').delete().eq('tenant_slug', slug);
+    await sb.from('order_history').insert(collections.orderHistory.map(r => ({ id: r.id, tenant_slug: slug, data: r.data, timestamp: r.timestamp })));
+    out.orderHistory = collections.orderHistory.length;
+  }
+  if (collections.kdsHistory && collections.kdsHistory.length) {
+    await sb.from('kds_history').delete().eq('tenant_slug', slug);
+    await sb.from('kds_history').insert(collections.kdsHistory.map(r => ({ tenant_slug: slug, data: r.data, served_at: r.served_at })));
+    out.kdsHistory = collections.kdsHistory.length;
+  }
+  return out;
 }
 
 // Full backup — all tenants
 app.get('/api/admin/backup', adminAuth, async (req, res) => {
-  if (!isSaasMode || !saasDb) return res.status(400).json({ error: 'SaaS mode not enabled' });
+  if (!isSaasMode) return res.status(400).json({ error: 'SaaS mode not enabled' });
   const zlib = require('zlib');
   try {
-    const tenants = await saasDb.collection('tenants').find({}).toArray();
-    const config  = await saasDb.collection('config').find({}).toArray();
-    const backup  = { timestamp: new Date().toISOString(), version: '1.0', saasDb: { tenants, config }, tenants: {} };
-    for (const t of tenants) {
-      backup.tenants[t.slug] = { dbName: t.dbName, collections: await exportTenantDb(t.dbName) };
+    const { data: tenants } = await getSb().from('tenants').select('*');
+    const { data: config }  = await getSb().from('saas_config').select('*');
+    const backup = { timestamp: new Date().toISOString(), version: '2.0', saasDb: { tenants: tenants || [], config: config || [] }, tenants: {} };
+    for (const t of (tenants || [])) {
+      backup.tenants[t.slug] = { slug: t.slug, collections: await exportTenantDb(t.slug) };
     }
     const date = new Date().toISOString().slice(0, 10);
     res.setHeader('Content-Type', 'application/gzip');
@@ -1086,15 +1077,15 @@ app.get('/api/admin/backup', adminAuth, async (req, res) => {
 
 // Single-tenant backup
 app.get('/api/admin/tenants/:slug/backup', adminAuth, async (req, res) => {
-  if (!isSaasMode || !saasDb) return res.status(400).json({ error: 'SaaS mode not enabled' });
+  if (!isSaasMode) return res.status(400).json({ error: 'SaaS mode not enabled' });
   const zlib = require('zlib');
-  const tenant = await saasDb.collection('tenants').findOne({ slug: req.params.slug });
+  const { data: tenant } = await getSb().from('tenants').select('*').eq('slug', req.params.slug).maybeSingle();
   if (!tenant) return res.status(404).json({ error: 'Tenant not found' });
   try {
     const backup = {
-      timestamp: new Date().toISOString(), version: '1.0',
-      slug: tenant.slug, name: tenant.name, dbName: tenant.dbName,
-      collections: await exportTenantDb(tenant.dbName),
+      timestamp: new Date().toISOString(), version: '2.0',
+      slug: tenant.slug, name: tenant.name,
+      collections: await exportTenantDb(tenant.slug),
     };
     const date = new Date().toISOString().slice(0, 10);
     res.setHeader('Content-Type', 'application/gzip');
@@ -1111,7 +1102,7 @@ app.post('/api/admin/restore',
   express.raw({ limit: '100mb', type: 'application/gzip' }),
   adminAuth,
   async (req, res) => {
-    if (!isSaasMode || !saasDb) return res.status(400).json({ error: 'SaaS mode not enabled' });
+    if (!isSaasMode) return res.status(400).json({ error: 'SaaS mode not enabled' });
     const zlib = require('zlib');
     try {
       const json = await new Promise((resolve, reject) =>
@@ -1120,30 +1111,16 @@ app.post('/api/admin/restore',
       const backup = JSON.parse(json);
       const results = {};
 
-      async function restoreTenantCols(dbName, collections) {
-        const db = saasClient.db(dbName);
-        const out = {};
-        for (const [colName, docs] of Object.entries(collections || {})) {
-          if (!Array.isArray(docs) || !docs.length) { out[colName] = 0; continue; }
-          await db.collection(colName).deleteMany({});
-          await db.collection(colName).insertMany(docs);
-          out[colName] = docs.length;
-        }
-        return out;
-      }
-
       if (backup.saasDb && backup.tenants) {
-        // Full backup — restore each tenant's collections only (do not overwrite tenant list)
         for (const [slug, tb] of Object.entries(backup.tenants)) {
-          const tenant = await saasDb.collection('tenants').findOne({ slug });
+          const { data: tenant } = await getSb().from('tenants').select('slug').eq('slug', slug).maybeSingle();
           if (!tenant) { results[slug] = { skipped: 'tenant not found in current DB' }; continue; }
-          results[slug] = await restoreTenantCols(tenant.dbName, tb.collections);
+          results[slug] = await restoreTenantCols(slug, tb.collections);
         }
       } else if (backup.slug && backup.collections) {
-        // Single-tenant backup
-        const tenant = await saasDb.collection('tenants').findOne({ slug: backup.slug });
+        const { data: tenant } = await getSb().from('tenants').select('slug').eq('slug', backup.slug).maybeSingle();
         if (!tenant) return res.status(404).json({ error: `Tenant '${backup.slug}' not found` });
-        results[backup.slug] = await restoreTenantCols(tenant.dbName, backup.collections);
+        results[backup.slug] = await restoreTenantCols(backup.slug, backup.collections);
       } else {
         return res.status(400).json({ error: 'Invalid backup format' });
       }
@@ -1300,14 +1277,14 @@ let demoStore = null; // initialized in start() if SaaS mode
 
 app.get('/api/menu', async (req, res) => {
   // In SaaS mode, check if tenant has demo mode enabled
-  if (isSaasMode && req.tenant && req.tenant.demoMenu) {
+  if (isSaasMode && req.tenant && req.tenant.demo_menu) {
     if (demoStore) return res.json(await demoStore.getMenuItems());
   }
   res.json(await req.store.getMenuItems());
 });
 app.put('/api/menu', async (req, res) => {
   // Block menu edits in demo mode
-  if (isSaasMode && req.tenant && req.tenant.demoMenu) {
+  if (isSaasMode && req.tenant && req.tenant.demo_menu) {
     return res.status(403).json({ error: 'Menu is read-only in demo mode' });
   }
   await req.store.saveMenuItems(req.body);
@@ -2214,20 +2191,16 @@ async function cleanupStaleBills(s) {
 
 async function start() {
   if (isSaasMode) {
-    // ── SaaS multi-tenant mode ──
-    const { MongoClient } = require('mongodb');
-    saasClient = new MongoClient(process.env.MONGODB_URI);
-    await saasClient.connect();
-    saasDb = saasClient.db('saas');
-    await saasDb.collection('tenants').createIndex({ slug: 1 }, { unique: true });
-    console.log('SaaS mode: connected to MongoDB, multi-tenant active');
+    // ── SaaS multi-tenant mode (Supabase) ──
+    if (!process.env.SUPABASE_URL) throw new Error('SUPABASE_URL required for SaaS mode');
+    const { error: pingErr } = await getSb().from('tenants').select('slug').limit(1);
+    if (pingErr) throw new Error(`SaaS Supabase connection failed: ${pingErr.message}`);
+    console.log('SaaS mode: connected to Supabase, multi-tenant active');
 
     // Pre-warm stores for all active tenants and sync shop names
-    const tenants = await saasDb.collection('tenants').find({ status: 'active' }).toArray();
-    for (const t of tenants) {
-      const ts = getTenantStore(t.slug, t.dbName);
-      await ts.connect();
-      // Ensure shop name/address is synced to tenant settings
+    const { data: tenants } = await getSb().from('tenants').select('*').eq('status', 'active');
+    for (const t of (tenants || [])) {
+      const ts = getTenantStore(t.slug);
       const settings = await ts.getSettings();
       if (!settings.shopName || settings.shopName !== t.name) {
         settings.shopName = t.name;
@@ -2235,12 +2208,11 @@ async function start() {
         await ts.saveSettings(settings);
       }
     }
-    console.log(`Pre-warmed ${tenants.length} tenant store(s)`);
+    console.log(`Pre-warmed ${(tenants || []).length} tenant store(s)`);
 
-    // Initialize demo database
-    demoStore = createTenantStore('pos_demo');
-    await demoStore.connect();
-    console.log('Demo database ready (pos_demo)');
+    // Demo store (uses tenant_slug = '_demo' in Supabase tables)
+    demoStore = createSupabaseTenantStore('_demo');
+    console.log('Demo store ready (_demo)');
   } else {
     // ── Single-tenant mode (original behavior) ──
     store = process.env.SUPABASE_URL ? createSupabaseStore()
