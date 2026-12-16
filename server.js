@@ -2193,7 +2193,7 @@ async function start() {
   if (isSaasMode) {
     // ── SaaS multi-tenant mode (Supabase) ──
     if (!process.env.SUPABASE_URL) throw new Error('SUPABASE_URL required for SaaS mode');
-    const { error: pingErr } = await getSb().from('tenants').select('slug').limit(1);
+    const { error: pingErr } = await getSb().from('bills').select('table_name').limit(1);
     if (pingErr) throw new Error(`SaaS Supabase connection failed: ${pingErr.message}`);
     console.log('SaaS mode: connected to Supabase, multi-tenant active');
 
